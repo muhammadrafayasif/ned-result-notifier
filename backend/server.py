@@ -156,6 +156,28 @@ async def check_results(background_tasks: BackgroundTasks, x_app_key: str | None
     background_tasks.add_task(process_check_results)
     return Response(status_code=202, content="Results check queued.")
 
+async def download_attachment(client, url, retries=3):
+
+    for attempt in range(retries):
+        try:
+            response = await client.get(url)
+            response.raise_for_status()
+            return response
+
+        except (httpx.ConnectError, httpx.TimeoutException) as e:
+
+            if attempt == retries - 1:
+                raise
+
+            wait_time = 2 ** attempt
+
+            print(
+                f"Attachment download failed: {e}. "
+                f"Retrying in {wait_time} seconds..."
+            )
+
+            await asyncio.sleep(wait_time)
+
 async def process_check_results():
     try:
         col = await get_mongo_collection()
@@ -340,17 +362,27 @@ Regards, <br>
 ResultsBot
 """, subtype="html")
     if attachment_urls:
-        async with httpx.AsyncClient() as client:
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(30),
+            limits=httpx.Limits(
+                max_connections=2,
+                max_keepalive_connections=1
+            ),
+            follow_redirects=True
+        ) as client:
             for n, url in enumerate(attachment_urls):
-                full_url = "https://www.neduet.edu.pk" + url
-                resp = await client.get(full_url)
-                resp.raise_for_status()
-                filename = f"{n+1}.{url.split('.')[-1]}"
+                resp = await download_attachment(client, url)
+                content_type = resp.headers.get(
+                    "content-type",
+                    "application/octet-stream"
+                )
+                maintype, subtype = content_type.split("/", 1)
+                filename = url.split("/")[-1].split("?")[0]
                 msg.add_attachment(
                     resp.content,
-                    maintype="image",
-                    subtype="jpeg",
-                    filename=filename
+                    maintype=maintype,
+                    subtype=subtype,
+                    filename=filename or f"attachment_{n+1}"
                 )
 
     await aiosmtplib.send(
