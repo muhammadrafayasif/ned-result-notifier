@@ -338,7 +338,7 @@ async def send_email(department, year, uniqueID, examName, attachment_urls = Non
     msg['To'] = formataddr(
         (f"All {department} Students, {year} Year",
         "ned.resultnotifier@moraph.dev")
-    )
+    ) if not first_time else "ned.resultnotifier@moraph.dev"
     if (bcc): msg['Bcc'] = ', '.join(bcc)
 
     if not first_time:
