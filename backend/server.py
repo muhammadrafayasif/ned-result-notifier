@@ -4,6 +4,7 @@ from fastapi import BackgroundTasks, FastAPI, HTTPException, Response, Header
 from fastapi.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel
+import traceback
 from lxml import html
 from redis import asyncio as redis
 from collections import defaultdict
@@ -279,6 +280,7 @@ async def process_check_results():
                     f"Failed sending email for "
                     f"{department_name}, {year_label} Year: {e}"
                 )
+                traceback.print_exc()
 
         # Update users whose emails were successfully sent.
         if users_to_update:
