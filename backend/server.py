@@ -157,24 +157,42 @@ async def check_results(background_tasks: BackgroundTasks, x_app_key: str | None
     background_tasks.add_task(process_check_results)
     return Response(status_code=202, content="Results check queued.")
 
-async def download_attachment(client, url, retries=3):
-
+async def download_attachment(client, url, retries=4):
     for attempt in range(retries):
         try:
-            response = await client.get(url)
+            response = await client.get(
+                url,
+                headers={
+                    "User-Agent": (
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                        "AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"
+                    ),
+                    "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+                },
+                follow_redirects=True,
+            )
+
             response.raise_for_status()
             return response
 
-        except (httpx.ConnectError, httpx.TimeoutException) as e:
-
+        except httpx.TransportError as e:
             if attempt == retries - 1:
+                logger.exception(
+                    "Attachment download failed after %s attempts: %s",
+                    retries,
+                    url,
+                )
                 raise
 
             wait_time = 2 ** attempt
 
-            print(
-                f"Attachment download failed: {e}. "
-                f"Retrying in {wait_time} seconds..."
+            logger.warning(
+                "Attachment download attempt %s/%s failed: %s. "
+                "Retrying in %s seconds.",
+                attempt + 1,
+                retries,
+                e,
+                wait_time,
             )
 
             await asyncio.sleep(wait_time)
@@ -369,19 +387,31 @@ ResultsBot
 """, subtype="html")
     if attachment_urls:
         async with httpx.AsyncClient(
-            timeout=httpx.Timeout(30),
-            limits=httpx.Limits(
-                max_connections=2,
-                max_keepalive_connections=1
+            timeout=httpx.Timeout(
+                connect=20.0,
+                read=60.0,
+                write=30.0,
+                pool=20.0
             ),
-            follow_redirects=True
+            limits=httpx.Limits(
+                max_connections=5,
+                max_keepalive_connections=0
+            ),
+            follow_redirects=True,
+            http2=False,
         ) as client:
             for n, url in enumerate(attachment_urls):
+                logger.info(
+                    "Downloading attachment %s/%s: %s",
+                    n + 1,
+                    len(attachment_urls),
+                    url
+                )
                 resp = await download_attachment(client, url)
                 content_type = resp.headers.get(
                     "content-type",
                     "application/octet-stream"
-                )
+                ).split(";")[0]
                 maintype, subtype = content_type.split("/", 1)
                 filename = url.split("/")[-1].split("?")[0]
                 msg.add_attachment(
