@@ -1,13 +1,12 @@
 from email.message import EmailMessage
-import httpx, asyncio, os, dotenv, aiosmtplib, uuid
-import json
-import logging
+import httpx, asyncio, os, dotenv, aiosmtplib, uuid, json, logging
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Response, Header
 from fastapi.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel
 from lxml import html
 from redis import asyncio as redis
+from collections import defaultdict
 dotenv.load_dotenv()
 logger = logging.getLogger(__name__)
 
@@ -121,18 +120,6 @@ async def get_details(x_app_key: str | None = Header(default=None, alias="X-App-
         results_released = table.xpath(".//td[text() = '-'] | .//th[text() = '-']")
         EXAM = text.split('(')[1].split(')')[0].strip()
 
-        # Check current status of the cron job
-        resp = await client.get("https://api.cron-job.org/jobs/7053319", headers={"Authorization": f"Bearer {os.getenv('CRON_JOB_API_KEY')}", 'Content-Type': 'application/json'})
-        is_enabled = resp.json().get("jobDetails").get("enabled")
-
-        # Once all results are released, disable the cron job to avoid unnecessary checks
-        # And if results are not released and cron job is disabled, enable the cron job to check again
-        if len(results_released) <= 2 and is_enabled:
-            await client.patch("https://api.cron-job.org/jobs/7053319", headers={"Authorization": f"Bearer {os.getenv('CRON_JOB_API_KEY')}", 'Content-Type': 'application/json'}, json={"job": {"enabled": False}})
-        elif not is_enabled and len(results_released) > 2:
-            await client.patch("https://api.cron-job.org/jobs/7053319", headers={"Authorization": f"Bearer {os.getenv('CRON_JOB_API_KEY')}", 'Content-Type': 'application/json'}, json={"job": {"enabled": True}})
-
-
     payload = {'all_results_released' : len(results_released) <= 2, 'exam_name': EXAM.title()}
 
     if cache is not None:
@@ -160,59 +147,105 @@ async def check_results(background_tasks: BackgroundTasks, x_app_key: str | None
     background_tasks.add_task(process_check_results)
     return Response(status_code=202, content="Results check queued.")
 
-
 async def process_check_results():
-    cache = None
     try:
         col = await get_mongo_collection()
+
         async with httpx.AsyncClient(timeout=10) as client:
-            resp = await client.get('https://www.neduet.edu.pk/examination_results')
+            resp = await client.get(
+                'https://www.neduet.edu.pk/examination_results'
+            )
+            resp.raise_for_status()
             webpage = resp.content
 
         doc = html.fromstring(webpage)
         table = doc.xpath('//table')[1]
+
         images = []
         for tr in table.xpath('.//tr')[3:]:
             row = []
             for td in tr.xpath('./td'):
-                links = [a.get('href') for a in td.xpath('.//a[@href]')]
+                links = [
+                    a.get('href')
+                    for a in td.xpath('.//a[@href]')
+                ]
                 row.append(links)
-            if row != []:
+
+            if row:
                 images.append(row)
 
-        tasks = []
-        users_to_update = []
+        # Group users by department and year
+        grouped_users = defaultdict(list)
+
         users = col.find({'notify': True})
+
         async for user in users:
-            results = images[user['department']][user['year']]
+            department = user['department']
+            year = user['year']
+
+            results = images[department][year]
+
             if results:
-                tasks.append(send_email(user['email'], user['department'], user['year'], user['uniqueID'], user['examName'], attachment_urls=results))
-                users_to_update.append(user['_id'])
+                grouped_users[(department, year)].append(user)
 
-        for i in range(0, len(tasks), 10):
-            await asyncio.gather(*tasks[i:i+10])
-            if i + 10 < len(tasks):
-                await asyncio.sleep(1)
+        users_to_update = []
 
+        # Send one email per department/year
+        for (department, year), group in grouped_users.items():
+
+            # Use the first user for the common email details
+            first_user = group[0]
+
+            bcc = [user['email'] for user in group]
+
+            try:
+                await send_email(
+                    department,
+                    year,
+                    first_user['uniqueID'],
+                    first_user['examName'],
+                    attachment_urls=images[department][year],
+                    bcc=bcc
+                )
+
+                users_to_update.extend(
+                    user['_id'] for user in group
+                )
+
+            except Exception as e:
+                print(
+                    f"Failed sending email for department "
+                    f"{department}, year {year}: {e}"
+                )
+
+        # Update only users whose group email was successfully sent
         if users_to_update:
-            await col.update_many({'_id': {'$in': users_to_update}}, {'$set': {'notify': False}})
+            await col.update_many(
+                {'_id': {'$in': users_to_update}},
+                {'$set': {'notify': False}}
+            )
+
             await col.delete_many({'notify': False})
+
     finally:
         cache = await get_redis_client()
+
         if cache is not None:
             try:
                 await cache.delete(CHECK_RESULTS_LOCK_KEY)
             except Exception:
                 pass
 
-async def send_email(to_email, department, year, uniqueID, examName, attachment_urls = None, first_time = False):
+
+async def send_email(department, year, uniqueID, examName, attachment_urls = None, first_time = False, bcc = []):
     department = DEPTS[department]
     year = YEARS[year]
 
     msg = EmailMessage()
     msg['Subject'] = "NEDUET Results Confirmation" if first_time else f"{year} Year Results are Released!"
-    msg['From'] = "ResultsBot <ned.resultnotifier@gmail.com>"
-    msg['To'] = to_email
+    msg['From'] = "ResultsBot <ned.resultnotifier@moraph.dev>"
+    msg['To'] = f"All {department} Students <ned.resultnotifier@moraph.dev>"
+    if (bcc): msg['Bcc'] = ', '.join(bcc)
 
     if not first_time:
         msg.set_content(f"""
@@ -256,9 +289,9 @@ ResultsBot
 
     await aiosmtplib.send(
         msg,
-        hostname="smtp.gmail.com",
+        hostname=os.getenv("HOST"),
         port=587,
         start_tls=True,
-        username="ned.resultnotifier@gmail.com",
+        username=os.getenv("USERNAME"),
         password=os.getenv("APP_KEY")
     )
