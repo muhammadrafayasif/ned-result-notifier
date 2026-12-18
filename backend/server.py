@@ -73,7 +73,7 @@ async def store_details(data : User, x_app_key: str | None = Header(default=None
             raise HTTPException(409, "The following email already exists in the database. O_O")
         else: 
             uniqueID = str(uuid.uuid4())
-            await send_email(data.email, data.department, data.year, uniqueID, data.examName, first_time=True)
+            await send_email(data.department, data.year, uniqueID, data.examName, first_time=True, bcc=[data.email])
             await col.insert_one({"email": data.email, "department": int(data.department), "year": int(data.year), "examName": data.examName, "uniqueID": uniqueID, "notify": True})
             return Response(status_code=200)
     
@@ -308,7 +308,7 @@ async def send_email(department, year, uniqueID, examName, attachment_urls = Non
     msg = EmailMessage()
     msg['Subject'] = "NEDUET Results Confirmation" if first_time else f"{year} Year Results are Released!"
     msg['From'] = "ResultsBot <ned.resultnotifier@moraph.dev>"
-    msg['To'] = f"All {department} Students <ned.resultnotifier@moraph.dev>"
+    msg['To'] = f"ned.resultnotifier@moraph.dev"
     if (bcc): msg['Bcc'] = ', '.join(bcc)
 
     if not first_time:
