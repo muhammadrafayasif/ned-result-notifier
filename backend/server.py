@@ -351,12 +351,12 @@ async def send_email(department, year, uniqueID, examName, attachment_urls = Non
     msg = EmailMessage()
     msg['Subject'] = "NEDUET Results Confirmation" if first_time else f"{year} Year Results are Released!"
     msg['From'] = formataddr(
-        ("ResultsBot", "ned.resultnotifier@moraph.dev")
+        ("ResultsBot", os.getenv("SENDER_EMAIL"))
     )
     msg['To'] = formataddr(
         (f"All {department} Students, {year} Year",
-        "ned.resultnotifier@moraph.dev")
-    ) if not first_time else "ned.resultnotifier@moraph.dev"
+        os.getenv("SENDER_EMAIL"))
+    ) if not first_time else os.getenv("SENDER_EMAIL")
     if (bcc): msg['Bcc'] = ', '.join(bcc)
 
     if not first_time:
