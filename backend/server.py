@@ -7,6 +7,7 @@ from pydantic import BaseModel
 from lxml import html
 from redis import asyncio as redis
 from collections import defaultdict
+from urllib.parse import urljoin
 dotenv.load_dotenv()
 logger = logging.getLogger(__name__)
 
@@ -115,12 +116,19 @@ async def get_details(x_app_key: str | None = Header(default=None, alias="X-App-
         webpage = resp.content
     
         doc = html.fromstring(webpage)
-        text = doc.xpath('//a[@id="Bachelors"]/parent::th')[0].text_content()
-        table = doc.xpath('//table')[1]
-        results_released = table.xpath(".//td[text() = '-'] | .//th[text() = '-']")
+
+        bachelors_section = doc.xpath('//div[@id="Bachelors"]')[0]
+        table = bachelors_section.xpath('following-sibling::table[1]')[0]
+
+        text = table.xpath('.//thead/tr[1]/th')[0].text_content()
+
+        results_released = table.xpath(
+            ".//td[normalize-space(.) = '-'] | .//th[normalize-space(.) = '-']"
+        )
+
         EXAM = text.split('(')[1].split(')')[0].strip()
 
-    payload = {'all_results_released' : len(results_released) <= 2, 'exam_name': EXAM.title()}
+    payload = {'all_results_released' : len(results_released) >= 140, 'exam_name': EXAM.title()}
 
     if cache is not None:
         try:
@@ -151,6 +159,7 @@ async def process_check_results():
     try:
         col = await get_mongo_collection()
 
+        # Fetch examination results page.
         async with httpx.AsyncClient(timeout=10) as client:
             resp = await client.get(
                 'https://www.neduet.edu.pk/examination_results'
@@ -159,73 +168,129 @@ async def process_check_results():
             webpage = resp.content
 
         doc = html.fromstring(webpage)
-        table = doc.xpath('//table')[1]
 
-        images = []
-        for tr in table.xpath('.//tr')[3:]:
+        # Locate the undergraduate results table.
+        bachelors_section = doc.xpath('//div[@id="Bachelors"]')
+
+        if not bachelors_section:
+            raise ValueError("Bachelor's section not found")
+
+        tables = bachelors_section[0].xpath(
+            'following-sibling::table[1]'
+        )
+        if not tables:
+            raise ValueError("Bachelor's results table not found")
+
+        table = tables[0]
+        # Extract results, indexed by department name.
+        images = {}
+        for tr in table.xpath('./tbody/tr'):
+            cells = tr.xpath('./td')
+
+            if not cells:
+                continue
+
+            department_name = cells[0].text_content().strip()
+
+            # Ignore departments not present in our mapping.
+            if department_name not in DEPTS.values():
+                continue
+
             row = []
-            for td in tr.xpath('./td'):
+            # Remaining cells represent First to Fifth Year.
+            for td in cells[1:]:
                 links = [
-                    a.get('href')
+                    urljoin(
+                        'https://www.neduet.edu.pk',
+                        a.get('href')
+                    )
                     for a in td.xpath('.//a[@href]')
                 ]
+
                 row.append(links)
 
-            if row:
-                images.append(row)
+            # Ensure exactly five year columns.
+            row = (row + [[] for _ in range(5)])[:5]
+            images[department_name] = row
 
-        # Group users by department and year
+        # Group users by department and year.
         grouped_users = defaultdict(list)
 
         users = col.find({'notify': True})
-
         async for user in users:
-            department = user['department']
-            year = user['year']
+            department = user.get('department')
+            year = user.get('year')
 
-            results = images[department][year]
+            # Validate department and year.
+            if department not in DEPTS or year not in YEARS:
+                continue
 
+            department_name = DEPTS[department]
+            year_index = year - 1
+
+            # Get results for this department and year.
+            department_results = images.get(department_name)
+
+            if not department_results:
+                continue
+
+            results = department_results[year_index]
+
+            # Only notify users if results are available.
             if results:
                 grouped_users[(department, year)].append(user)
 
         users_to_update = []
-
-        # Send one email per department/year
+        # Send one email per department/year group.
         for (department, year), group in grouped_users.items():
 
-            # Use the first user for the common email details
             first_user = group[0]
 
-            bcc = [user['email'] for user in group]
+            department_name = DEPTS[department]
+            year_label = YEARS[year]
 
+            bcc = [
+                user['email']
+                for user in group
+            ]
+            attachment_urls = images[department_name][year - 1]
             try:
                 await send_email(
                     department,
                     year,
                     first_user['uniqueID'],
                     first_user['examName'],
-                    attachment_urls=images[department][year],
+                    attachment_urls=attachment_urls,
                     bcc=bcc
                 )
-
+                # Mark group users for update only after success.
                 users_to_update.extend(
                     user['_id'] for user in group
                 )
 
-            except Exception as e:
                 print(
-                    f"Failed sending email for department "
-                    f"{department}, year {year}: {e}"
+                    f"Email sent successfully for "
+                    f"{department_name} ({year_label} Year) "
+                    f"to {len(group)} users."
                 )
 
-        # Update only users whose group email was successfully sent
+            except Exception as e:
+                print(
+                    f"Failed sending email for "
+                    f"{department_name}, {year_label} Year: {e}"
+                )
+
+        # Update users whose emails were successfully sent.
         if users_to_update:
             await col.update_many(
                 {'_id': {'$in': users_to_update}},
                 {'$set': {'notify': False}}
             )
-
+            # Preserve the original cleanup behavior.
             await col.delete_many({'notify': False})
+
+    except Exception as e:
+        print(f"Error processing examination results: {e}")
 
     finally:
         cache = await get_redis_client()
@@ -235,7 +300,6 @@ async def process_check_results():
                 await cache.delete(CHECK_RESULTS_LOCK_KEY)
             except Exception:
                 pass
-
 
 async def send_email(department, year, uniqueID, examName, attachment_urls = None, first_time = False, bcc = []):
     department = DEPTS[department]
